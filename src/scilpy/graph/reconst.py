@@ -1,24 +1,28 @@
-import numpy as np
-from dipy.reconst.shm import sh_to_sf
-from scipy.sparse import coo_array
-from scipy.ndimage import binary_dilation
+# -*- coding: utf-8 -*-
 
+import logging
+
+import numpy as np
 from dipy.data import get_sphere
 from dipy.reconst.bingham import sf_to_bingham, _single_bingham_to_sf
 from dipy.reconst.shm import sh_to_sf, calculate_max_order
+from scipy.ndimage import binary_dilation
+from scipy.sparse import coo_array
 
 
-def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max, max_turn_deg, wm_mask=None, gm_mask=None):
+def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy,
+                       threshold, nufo_max, max_turn_deg, wm_mask=None,
+                       gm_mask=None):
     """
     Build the sparse array for a given set of nodes, with weights.
     For each voxel in nodes_mask, one node is created per fiber orientation.
     Each node is connected to all other nodes in its voxel's neighborhood.
-    Neighborhood size is 5x5x5 voxels. 
+    Neighborhood size is 5x5x5 voxels.
 
     Parameters
     ----------
     nodes_mask : np.ndarray
-        Binary mask of voxels that will be graph nodes. Neighboring voxels 
+        Binary mask of voxels that will be graph nodes. Neighboring voxels
         outside the mask can still be connected to as targets.
     sh : ndarray
         Spherical harmonics volume. Ex: ODF or fODF.
@@ -27,9 +31,14 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
     is_legacy : bool
         Whether to use the legacy SH basis convention.
     threshold : float
-        Minimum edge cost below which an edge is discarded.
+        Edges with a weight (before dividing by the step length) below this
+        threshold are discarded. Must be > 0, since edge costs are
+        1 / weight.
     nufo_max : int
         Maximum number of fiber orientations per voxel.
+    max_turn_deg : float
+        Maximum turning angle, in degrees, between the peaks of two
+        connected nodes, for a step of one voxel.
     wm_mask : np.ndarray, optional
         White matter mask, used to constrain edge cost computation.
     gm_mask : np.ndarray, optional
@@ -39,8 +48,8 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
     Returns
     -------
     csr : scipy.sparse.csr_array
-        Normalized sparse adjacency matrix. Edge costs are stored as 1/weight so that
-        shortest-path algorithms minimize cost.
+        Normalized sparse adjacency matrix. Edge costs are stored as
+        1/weight so that shortest-path algorithms minimize cost.
     node_to_voxel : np.ndarray
         Maps each node ID to its voxel coordinates and direction index:
         node_to_voxel[node_id] = [x, y, z, direction_index].
@@ -52,7 +61,11 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
         peak_dirs[x, y, z, lobe_index] = [i, j ,k]
     """
 
-    # Create a mask that will include neighboring voxels of nodes with a graph label
+    if threshold <= 0:
+        raise ValueError("threshold must be > 0, got {}.".format(threshold))
+
+    # Create a mask that will include neighboring voxels of nodes with a graph
+    # label
     footprint = np.ones((5, 5, 5), dtype=bool)
     expanded_mask = binary_dilation(nodes_mask, structure=footprint)
 
@@ -74,13 +87,13 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
     # We will have one graph node per direction
     n_nodes_per_voxel = nufo_max * 2
 
-    # The maximum theoritical number of edges.
+    # The maximum theoretical number of edges.
     # 98 is the number of neighboring voxels after excluding the 26
     # duplicate directions from the 5x5x5 neighborhood (e.g. (1, 0, 0)
     # and (2, 0, 0))
-    # We divide by 2 to exclude opposite directions and then again by 
+    # We divide by 2 to exclude opposite directions and then again by
     # 2 to exclude voxels located behind the current ODF lobe because all
-    # those edges will be rejected, hence the division by 4. 
+    # those edges will be rejected, hence the division by 4.
     n_edges = int(nodes_mask.sum() * 98 * (n_nodes_per_voxel ** 2)/4)
 
     rows = np.zeros((n_edges), dtype=int)
@@ -90,7 +103,7 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
     n_nodes = int(expanded_mask.sum()) * n_nodes_per_voxel
 
     voxel_to_node = np.full(
-        (nodes_mask.shape[0], nodes_mask.shape[1], nodes_mask.shape[2], n_nodes_per_voxel), -1, dtype=np.int32)
+        nodes_mask.shape[:3] + (n_nodes_per_voxel,), -1, dtype=np.int32)
     # Shape (n_nodes, 4) because we store spatial position and dir index
     # for each node. (x, y, z, dir_index)
     node_to_voxel = np.zeros((n_nodes, 4), dtype=int)
@@ -106,17 +119,20 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
             node_count = node_count + 1
 
     count = 0
-    progress = 0
-    for voxel in np.argwhere(nodes_mask):
+    voxels = np.argwhere(nodes_mask)
+    log_every = max(1, len(voxels) // 10)
+    for v, voxel in enumerate(voxels):
         nodes = voxel_to_node[tuple(voxel)]
-        # Adds possibility of an edge to the actual node closest neighbor in 98 directions
+        # Adds possibility of an edge to the actual node closest neighbor in 98
+        # directions
         neighbors, directions = _get_neighbors(
             voxel, voxel_to_node=voxel_to_node)
         for node in nodes:
             for i, neighbor in enumerate(neighbors):
                 weight = _compute_weight_bingham(
-                    node, neighbor, directions[i], sphere, bingham_params, node_to_voxel, 
-                    max_turn_deg, wm_mask=wm_mask, gm_mask=gm_mask)
+                    node, neighbor, directions[i], sphere, bingham_params,
+                    node_to_voxel, max_turn_deg, wm_mask=wm_mask,
+                    gm_mask=gm_mask)
                 dist = np.linalg.norm(directions[i])
                 if weight * dist >= threshold:
                     rows[count] = node
@@ -124,9 +140,9 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
                     # We will later want to minimize the path cost
                     edge_costs[count] = 1/weight
                     count = count + 1
-            progress += 98 * n_nodes_per_voxel
-        print(f"\r{progress}/{n_edges*4}  ({100*progress/(n_edges*4):.1f}%)",
-              end="", flush=True)
+        if (v + 1) % log_every == 0:
+            logging.info("Graph edges: {}/{} voxels done."
+                         .format(v + 1, len(voxels)))
 
     n_total = int(voxel_to_node.max()) + 1
 
@@ -143,13 +159,17 @@ def build_sparse_array(nodes_mask, sh, sh_basis, is_legacy, threshold, nufo_max,
     return csr, node_to_voxel, voxel_to_node, peak_dirs
 
 
-def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_to_voxel, max_turn_deg, wm_mask=None, gm_mask=None, theta_max=4*np.pi/98, alpha=1):
+def _compute_weight_bingham(start, end, direction, sphere, bingham_params,
+                            node_to_voxel, max_turn_deg, wm_mask=None,
+                            gm_mask=None, theta_max=4 * np.pi / 98, alpha=1):
     """
     Compute the edge weight from a start node to an end node using the
-    Bingham-fitted lobes of the ODFs. Each node is one oriented ODF lobe in a voxel.
+    Bingham-fitted lobes of the ODFs. Each node is one oriented ODF lobe in a
+    voxel.
 
     The weight is set to 0 if the step does not point forward for both
-    oriented lobes, or if the turning angle between them is too large. Otherwise:
+    oriented lobes, or if the turning angle between them is too large.
+    Otherwise:
 
         weight = pmat * sqrt(p_start * p_end) / ||direction||
 
@@ -161,8 +181,8 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
     ----------
     start : int
         ID of the starting node.
-    end : int 
-        ID of the target node. 
+    end : int
+        ID of the target node.
     direction : np.ndarray
         Vector from the start node's voxel to the end node's voxel.
         It must not be normalized.
@@ -175,7 +195,7 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
         Maps each node ID to its voxel coordinates and direction index:
         node_to_voxel[node_id] = [x, y, z, direction_index]. The direction
         index encodes the lobe index and its orientation (+1 or -1) and is
-        decoded with `_get_lobe_id`.
+        decoded with `get_lobe_id`.
     max_turn_deg : float
         Maximum turning angle allowed between the two oriented peaks, in
         degrees, for a step of length 1. The actual threshold grows with
@@ -203,8 +223,9 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
     -------
     [1] Iturria-Medina et al. Characterizing brain anatomical connections
     using diffusion weighted MRI and graph theory, Neuroimage, 2007.
-    [2] Sotiropoulos et al. Brain tractography using Q-ball imaging and graph theory: 
-    Improved connectivities through fibre crossings via a model-based approach, 
+    [2] Sotiropoulos et al. Brain tractography using Q-ball imaging and graph
+    theory:
+    Improved connectivities through fibre crossings via a model-based approach,
     Neuroimage, 2009
     """
 
@@ -212,13 +233,15 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
     vox_start = node_to_voxel[start]
     vox_end = node_to_voxel[end]
 
-    # Compute the tissue probaility term for both nodes
+    # Compute the tissue probability term for both nodes
     # Equations are from reference [1]
     if wm_mask is not None and gm_mask is not None:
-        pmat_start = (alpha * wm_mask[tuple(vox_start[:3])] + gm_mask[tuple(
-            vox_start[:3])])/(1 + (alpha - 1) * wm_mask[tuple(vox_start[:3])])
-        pmat_end = (alpha * wm_mask[tuple(vox_end[:3])] + gm_mask[tuple(vox_end[:3])])/(
-            1 + (alpha - 1) * wm_mask[tuple(vox_end[:3])])
+        wm_start = wm_mask[tuple(vox_start[:3])]
+        wm_end = wm_mask[tuple(vox_end[:3])]
+        pmat_start = (alpha * wm_start + gm_mask[tuple(vox_start[:3])]) / \
+            (1 + (alpha - 1) * wm_start)
+        pmat_end = (alpha * wm_end + gm_mask[tuple(vox_end[:3])]) / \
+            (1 + (alpha - 1) * wm_end)
         pmat = pmat_start * pmat_end
     elif wm_mask is not None:
         # Probability of both nodes being in the white matter
@@ -226,7 +249,8 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
         pmat_end = wm_mask[tuple(vox_end[:3])]
         pmat = pmat_start * pmat_end
     else:
-        # If no mask is given, we assume that all nodes are part of the white matter
+        # If no mask is given, we assume that all nodes are part of the white
+        # matter
         pmat = 1
 
     # Define a cone to calculate the alignments of the ODFs
@@ -235,13 +259,12 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
     direction = direction / dir_norm
     mask = np.dot(sphere.vertices, direction) > np.cos(theta_max)
 
-    lobe_id_start, orientation_start = _get_lobe_id(vox_start[3])
-    lobe_id_end, orientation_end = _get_lobe_id(vox_end[3])
+    lobe_id_start, orientation_start = get_lobe_id(vox_start[3])
+    lobe_id_end, orientation_end = get_lobe_id(vox_end[3])
 
-    lobe_params_start = bingham_params[vox_start[0],
-                                       vox_start[1], vox_start[2], lobe_id_start]
-    lobe_params_end = bingham_params[vox_end[0],
-                                     vox_end[1], vox_end[2], lobe_id_end]
+    lobe_params_start = bingham_params[tuple(vox_start[:3]) +
+                                       (lobe_id_start,)]
+    lobe_params_end = bingham_params[tuple(vox_end[:3]) + (lobe_id_end,)]
 
     d_start = orientation_start * lobe_params_start[3:6]
     d_end = orientation_end * lobe_params_end[3:6]
@@ -267,7 +290,7 @@ def _compute_weight_bingham(start, end, direction, sphere, bingham_params, node_
     return weight
 
 
-def _get_lobe_id(direction_index):
+def get_lobe_id(direction_index):
     """
     Decode a node's direction index into its lobe index and orientation.
 
@@ -364,10 +387,12 @@ def _get_neighbors(voxel, voxel_to_node):
     for x_offset in range(-2, 3):
         for y_offset in range(-2, 3):
             for z_offset in range(-2, 3):
-                if x_offset % 2 == 0 and y_offset % 2 == 0 and z_offset % 2 == 0:
+                if (x_offset % 2 == 0 and y_offset % 2 == 0
+                        and z_offset % 2 == 0):
                     continue
                 nx, ny, nz = x + x_offset, y + y_offset, z + z_offset
-                if not (0 <= nx < shape[0] and 0 <= ny < shape[1] and 0 <= nz < shape[2]):
+                if not (0 <= nx < shape[0] and 0 <= ny <
+                        shape[1] and 0 <= nz < shape[2]):
                     continue
 
                 neighbor_voxel = [nx, ny, nz]

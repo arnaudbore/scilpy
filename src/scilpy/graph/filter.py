@@ -1,8 +1,9 @@
 import numpy as np
 
+
 def remove_orphan_nodes(csr_graph, node_to_voxel, voxel_to_node):
     """
-    Remove nodes with no connections from a graph built with fODFs. 
+    Remove nodes with no connections from a graph built with fODFs.
     Updates node_to_voxel and voxel_to_node to reflect the new node IDs.
 
     Parameters
@@ -35,7 +36,7 @@ def remove_orphan_nodes(csr_graph, node_to_voxel, voxel_to_node):
     csr_filtered = csr_graph[node_mask][:, node_mask]
 
     # node_to_voxel may have more rows than the graph has nodes,
-    # so truncate it to n_total before filtering    
+    # so truncate it to n_total before filtering
     node_to_voxel_filtered = node_to_voxel[:n_total][node_mask]
 
     # Old ID -> new ID: kept nodes are renumbered 0, 1, 2, ...
@@ -44,7 +45,7 @@ def remove_orphan_nodes(csr_graph, node_to_voxel, voxel_to_node):
     old_to_new[node_mask] = np.arange(node_mask.sum())
 
     # Remap the node IDs in voxel_to_node. Empty slots (-1) and IDs
-    # outside the graph are set to -1.    
+    # outside the graph are set to -1.
     voxel_to_node_updated = voxel_to_node.copy()
     valid = (voxel_to_node >= 0) & (voxel_to_node < n_total)
     voxel_to_node_updated[valid] = old_to_new[voxel_to_node[valid]]

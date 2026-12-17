@@ -10,7 +10,7 @@ from dipy.tracking.streamline import set_number_of_points
 from scilpy.graph.io import load_graph
 from scilpy.graph.solve import solve_dijkstra_multiple_paths, path_is_valid
 from scilpy.tracking.utils import TrackingDirection
-from scilpy.graph.reconst import _get_lobe_id
+from scilpy.graph.reconst import get_lobe_id
 from scilpy.tractograms.streamline_operations import smooth_line_spline
 
 
@@ -78,7 +78,7 @@ class RAPContinue(RAP):
 class RAPSwitch(RAP):
     """RAP class that switches tracking parameters when inside the RAP mask/label."""
 
-    def __init__(self, rap_volume, propagators: dict, graph_tracking=False):
+    def __init__(self, rap_volume, propagators: dict, other_labels=()):
         """
         Parameters
         ----------
@@ -89,8 +89,10 @@ class RAPSwitch(RAP):
             If --in_odf is provided, contains {odf_path: propagator}
             as default. Additional propagators are keyed by their label,
             loaded from the 'filename' key in rap_policies.json.
-        graph_tracking : bool
-            True if we are using hybrid tracking (local + graph tracking)
+        other_labels : iterable of str, optional
+            Labels handled by a child class rather than by an
+            ODFPropagator (e.g. graph labels in RAPHybrid). They are not
+            reported as missing from the configuration.
         """
         base_propagator = list(propagators.values())[
             0] if propagators else None
@@ -108,21 +110,20 @@ class RAPSwitch(RAP):
         else:
             self._base = {}
 
-        if not graph_tracking:
-            # Check if all labels in the volume are covered by the configuration
-            unique_labels = np.unique(rap_volume.data)
-            # Remove 0 (background) and convert to int
-            unique_labels = [int(label)
-                             for label in unique_labels if label > 0]
+        # Check if all labels in the volume are covered by the configuration
+        unique_labels = np.unique(rap_volume.data)
+        # Remove 0 (background) and convert to int
+        unique_labels = [int(label) for label in unique_labels if label > 0]
+        known_labels = set(self._propagators.keys()) | \
+            {str(label) for label in other_labels}
 
-            if unique_labels:
-                missing_labels = [label for label in unique_labels
-                                  if str(label) not in self._propagators.keys()]
-                if missing_labels:
-                    logging.warning(
-                        f"Labels {missing_labels} found in RAP volume but not in "
-                        f"methods config. Base params will be used for these labels."
-                    )
+        missing_labels = [label for label in unique_labels
+                          if str(label) not in known_labels]
+        if missing_labels:
+            logging.warning(
+                f"Labels {missing_labels} found in RAP volume but not in "
+                f"methods config. Base params will be used for these labels."
+            )
 
     def rap_multistep_propagate(self, line, prev_direction):
         """
@@ -216,8 +217,27 @@ class RAPSwitch(RAP):
 
 
 class RAPHybrid(RAPSwitch):
+    """
+    RAP class mixing local tracking and graph tracking.
 
-    # TODO Fuse this class with the RAPSwitch class. 
+    Labels configured with an ODF propagator behave as in RAPSwitch. Inside a
+    label configured with the "graph" propagator, the streamline does not
+    advance step by step: it jumps along one of the shortest paths of a
+    precomputed graph (see scil_graph_build) from its entry point to the
+    border of the graph region, then local tracking resumes from the path's
+    last node, in the direction of that node's fODF peak.
+
+    Paths are chosen at random among the best valid paths of the entry node,
+    weighted by their strength. Paths of the nodes on the border of the graph
+    region are computed when the class is created, the others the first time
+    a streamline reaches them.
+
+    Only one graph file is supported: several labels can use the graph
+    propagator, but they must all point to the same file, built on the same
+    grid as the RAP labels.
+    """
+
+    # TODO Fuse this class with the RAPSwitch class.
 
     def __init__(self, rap_volume, propagators: dict):
         """
@@ -240,7 +260,8 @@ class RAPHybrid(RAPSwitch):
         odf_propagators = {k: v for k, v in propagators.items()
                            if k not in graph_entries}
 
-        super().__init__(rap_volume, odf_propagators, graph_tracking=True)
+        super().__init__(rap_volume, odf_propagators,
+                         other_labels=graph_entries.keys())
 
         # Right now we assume that only one graph is provided.
         # Multiple regions can have a graph label, as long as all
@@ -249,8 +270,17 @@ class RAPHybrid(RAPSwitch):
         self.graph_labels = {int(k) for k in graph_entries}
         graph_file = next(iter(graph_entries.values()))
 
-        self.csr, self.node_to_voxel, self.voxel_to_node, self.nodes_mask, affine, self.peak_dirs = load_graph(
-            graph_file)
+        (self.csr, self.node_to_voxel, self.voxel_to_node, self.nodes_mask,
+         _, self.peak_dirs) = load_graph(graph_file)
+
+        # The graph is indexed with the voxel coordinates of the tracking
+        # space: it must have been built on the same grid as the RAP labels.
+        if self.nodes_mask.shape != rap_volume.data.shape[:3]:
+            raise ValueError(
+                "The graph {} was built on a grid of shape {}, but the RAP "
+                "volume has shape {}. Build the graph on the same grid as "
+                "the RAP labels.".format(graph_file, self.nodes_mask.shape,
+                                         rap_volume.data.shape[:3]))
 
         self.exit_mask = self._get_exit_mask()
         self.perimeter_mask = self._get_perimeter_mask()
@@ -317,7 +347,10 @@ class RAPHybrid(RAPSwitch):
             Whether the line is valid.
         """
         pos = line[-1]
-        pos_round = np.round(pos).astype(int)
+        # Tracking is done in voxel space, origin center: the voxel holding
+        # pos is round(pos). Clip in case pos sits on the volume's border.
+        pos_round = np.clip(np.round(pos).astype(int), 0,
+                            np.asarray(self.nodes_mask.shape) - 1)
         diff_pos = pos - pos_round
 
         peak_dirs_at_pos = self.peak_dirs[tuple(pos_round)]
@@ -325,6 +358,7 @@ class RAPHybrid(RAPSwitch):
         # Get most likely node in the voxel depending on where we come from
         max_dot = 0
         max_idx = 0
+        is_up = True
         for i, peak_dir in enumerate(peak_dirs_at_pos):
             dir_norm = np.linalg.norm(peak_dir, axis=-1, keepdims=True)
             if dir_norm < 1e-6:
@@ -336,6 +370,11 @@ class RAPHybrid(RAPSwitch):
                 max_idx = i
                 is_up = dot >= 0
 
+        # No peak in this voxel, or all peaks are perpendicular to the
+        # incoming direction: there is no node to continue from.
+        if max_dot == 0:
+            return line, prev_direction, False
+
         node_idx = 2 * max_idx + (0 if is_up else 1)
         start_node = self.voxel_to_node[pos_round[0],
                                         pos_round[1], pos_round[2], node_idx]
@@ -343,9 +382,8 @@ class RAPHybrid(RAPSwitch):
         if start_node < 0:
             return line, prev_direction, False
 
-        candidate_paths = self.valid_paths_voxel[start_node]
-        candidate_endpoints = self.valid_endpoints[start_node]
-        path_strengths = self.valid_paths_strength[start_node]
+        candidate_paths, candidate_endpoints, path_strengths = \
+            self._get_valid_paths(start_node)
 
         if len(candidate_paths) == 0:
             return line, prev_direction, False
@@ -374,7 +412,7 @@ class RAPHybrid(RAPSwitch):
         chosen_path = candidate_paths[chosen_idx]
         chosen_endpoint = candidate_endpoints[chosen_idx]
 
-        lobe_id, orientation = _get_lobe_id(chosen_endpoint[3])
+        lobe_id, orientation = get_lobe_id(chosen_endpoint[3])
 
         endpoint_dir = orientation * \
             self.peak_dirs[chosen_endpoint[0],
@@ -407,44 +445,71 @@ class RAPHybrid(RAPSwitch):
         return perimeter_mask
 
     def _precompute_valid_paths(self):
-        """        
-        Computes all valid paths starting from every node in the perimeter mask to every
-        node in the exit mask. Keeps at most the 40 "best" paths. 
-        Paths are represented as lists of voxels.
-
-        Each path is associated to an endpoint (voxel + direction index), and a path
-        strength (float).
+        """
+        Computes the valid paths of every node in the perimeter mask, where
+        streamlines normally enter the graph region. Other nodes are computed
+        on demand by _get_valid_paths.
         """
         for voxel in np.argwhere(self.perimeter_mask):
             for node in self.voxel_to_node[tuple(voxel)]:
-                if node < 0:
-                    continue
-                paths = solve_dijkstra_multiple_paths(self.csr, self.node_to_voxel,
-                                                      self.voxel_to_node, self.nodes_mask,
-                                                      start_node=node,
-                                                      exit_mask=self.exit_mask,
-                                                      nb_paths=40)
+                if node >= 0:
+                    self._get_valid_paths(node)
 
-                candidate_paths = []
-                candidate_endpoints = []
-                path_strengths = []
-                for path_node in paths:
-                    if path_node is None:
-                        continue
-                    path_voxel_with_dir_index = [
-                        self.node_to_voxel[p] for p in path_node]
-                    path_voxel = [p[:3] for p in path_voxel_with_dir_index]
-                    if path_is_valid(path_voxel):
-                        candidate_paths.append(
-                            np.array(self._interpolate_path(path_voxel), dtype=np.float32))
-                        candidate_endpoints.append(
-                            path_voxel_with_dir_index[-1])
-                        path_strengths.append(
-                            self._compute_path_strength(path_node))
+    def _get_valid_paths(self, node):
+        """
+        Return the valid paths starting from a node, computing and caching
+        them the first time the node is reached.
 
-                self.valid_paths_voxel[node] = candidate_paths
-                self.valid_endpoints[node] = candidate_endpoints
-                self.valid_paths_strength[node] = path_strengths
+        Paths go from the node to the exit mask. At most the 40 "best"
+        paths are kept, and paths that turn too sharply are rejected.
+        Each path is associated to an endpoint (voxel + direction index)
+        and a path strength (float).
+
+        Parameters
+        ----------
+        node : int
+            ID of the start node.
+
+        Returns
+        -------
+        candidate_paths : list of np.ndarray
+            Interpolated paths, in voxel coordinates.
+        candidate_endpoints : list of np.ndarray
+            Endpoint of each path: [x, y, z, direction_index].
+        path_strengths : list of float
+            Strength of each path, between 0 and 1.
+        """
+        if node in self.valid_paths_voxel:
+            return (self.valid_paths_voxel[node], self.valid_endpoints[node],
+                    self.valid_paths_strength[node])
+
+        paths = solve_dijkstra_multiple_paths(self.csr, self.node_to_voxel,
+                                              self.voxel_to_node,
+                                              self.nodes_mask,
+                                              start_node=node,
+                                              exit_mask=self.exit_mask,
+                                              nb_paths=40)
+
+        candidate_paths = []
+        candidate_endpoints = []
+        path_strengths = []
+        for path_node in paths:
+            if path_node is None:
+                continue
+            path_voxel_with_dir_index = [
+                self.node_to_voxel[p] for p in path_node]
+            path_voxel = [p[:3] for p in path_voxel_with_dir_index]
+            if path_is_valid(path_voxel):
+                candidate_paths.append(
+                    np.array(self._interpolate_path(path_voxel),
+                             dtype=np.float32))
+                candidate_endpoints.append(path_voxel_with_dir_index[-1])
+                path_strengths.append(self._compute_path_strength(path_node))
+
+        self.valid_paths_voxel[node] = candidate_paths
+        self.valid_endpoints[node] = candidate_endpoints
+        self.valid_paths_strength[node] = path_strengths
+        return candidate_paths, candidate_endpoints, path_strengths
 
     def _correct_path(self, path_voxel, diff):
         """

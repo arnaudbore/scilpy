@@ -42,14 +42,23 @@ A few notes on Region-Adaptive Propagation (RAP):
     volume (--rap_labels) or a binary mask (--rap_mask)
     - Method 'continue': continues tracking with the same parameters inside the
       RAP region.
-    - Method 'switch': switches propagator (ODF or graph), algo, theta, 
-      step_size, and fODF/graph model per label, based on a JSON policy file 
-      (--rap_params). --in_odf and --rap_params are mutually exclusive. 
-      Each label in the JSON must specify a propagator type, filename and sh_basis.
-      Multiple labels can share the same file without loading it twice in memory. 
-      Multiple labels can share the same graph file, but only one graph file can
-      be loaded for the moment. The graph must correspond exactly to only the regions 
-      labeled as graph regions. See --rap_params help for expected JSON format.
+    - Method 'switch': switches propagator (ODF or graph), algo, theta,
+      step_size, and fODF model per label, based on a JSON policy file
+      (--rap_params). --in_odf and --rap_params are mutually exclusive.
+      Each label in the JSON must specify a propagator type and a filename.
+      ODF labels also need sh_basis, algo, theta and step_size. Multiple
+      labels can share the same fODF file without loading it twice in
+      memory. See --rap_params help for expected JSON format.
+    - Graph labels ("propagator": "graph") use a graph built with
+      scil_graph_build. Inside these labels, the streamline jumps along a
+      shortest path of the graph to the border of the region, then local
+      tracking resumes with the ODF propagator of the label it lands in.
+      Only "filename" (the .npz graph) is read for graph labels; the other
+      keys are ignored. Several labels can share the graph file, but only
+      one graph file is supported for the moment. The graph must be built
+      on the same grid as the RAP labels, with a nodes mask matching the
+      graph labels. At least one label must use the ODF propagator, and the
+      seed mask should exclude the graph regions.
 
 -------------------------------------------------------------------------------
 Reference:
@@ -341,6 +350,7 @@ def main():
         loaded_datasets = {}
         prev_res = None
         graph_tracking = False
+        graph_file = None
         for label, cfg in rap_params.get('methods', {}).items():
             if cfg.get('propagator').lower() == 'odf':
                 filename = cfg['filename']
@@ -381,7 +391,14 @@ def main():
                     sub_sphere=args.sub_sphere, space=our_space,
                     origin=our_origin, is_legacy=is_legacy)
             elif cfg.get('propagator').lower() == 'graph':
-                propagators[label] = cfg['filename']
+                filename = cfg['filename']
+                if graph_file is not None and filename != graph_file:
+                    parser.error("Only one graph file is supported, but "
+                                 "labels use both {} and {}."
+                                 .format(graph_file, filename))
+                assert_inputs_exist(parser, filename)
+                graph_file = filename
+                propagators[label] = filename
                 graph_tracking = True
                 logging.warning("You are using graph tracking. Make sure that " \
                 "the seed mask excludes all graph regions. Think of using " \
@@ -398,7 +415,14 @@ def main():
                          'propagator type.')
 
     if propagator is None and propagators:
-        propagator = next(iter(propagators.values()))
+        # Graph labels are stored as filenames: the base propagator must be
+        # one of the ODF propagators, whatever the order of the labels.
+        odf_propagators = [p for p in propagators.values()
+                           if not isinstance(p, str)]
+        if not odf_propagators:
+            parser.error('Graph tracking needs at least one label using the '
+                         '"odf" propagator in rap_policies.json.')
+        propagator = odf_propagators[0]
 
     mask_res = mask_img.header.get_zooms()[:3]
     mask = DataVolume(mask_data, mask_res, args.mask_interp)
@@ -423,18 +447,18 @@ def main():
         rap_label_res = rap_label_img.header.get_zooms()[:3]
         rap_volume = DataVolume(rap_label_data, rap_label_res, 'nearest')
 
-    bbox_valid_check = True
     if args.rap_method == "continue":
         rap = RAPContinue(rap_volume, propagator, step_size=vox_step_size)
     elif args.rap_method == "switch":
-        if graph_tracking is True:
+        if graph_tracking:
+            if not args.rap_labels:
+                parser.error('Graph tracking needs --rap_labels.')
+            graph_affine = np.load(graph_file)['affine']
+            if not np.allclose(graph_affine, rap_label_img.affine):
+                parser.error('The graph {} was not built on the same grid as '
+                             '--rap_labels (different affines).'
+                             .format(graph_file))
             rap = RAPHybrid(rap_volume, propagators)
-            # Interpolation and path correction (offset) makes some streamlines
-            # exit the bounding box. For now, we set the bounding box check to false
-            # to be able to save the tractogram. 
-            # We should fix the root cause to eventually be able to set
-            # the bounding box check to true. 
-            bbox_valid_check = False
         else:
             rap = RAPSwitch(rap_volume, propagators)
     else:
@@ -482,7 +506,7 @@ def main():
     sft = StatefulTractogram(streamlines, mask_img,
                              space=our_space, origin=our_origin,
                              data_per_streamline=data_per_streamline)
-    save_tractogram(sft, args.out_tractogram, bbox_valid_check=bbox_valid_check)
+    save_tractogram(sft, args.out_tractogram)
 
 
 if __name__ == "__main__":

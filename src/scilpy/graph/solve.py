@@ -1,68 +1,16 @@
+# -*- coding: utf-8 -*-
+
 import numpy as np
-from scipy.sparse.csgraph import dijkstra
 from scipy.ndimage import binary_dilation
-import nibabel as nib
+from scipy.sparse.csgraph import dijkstra
 
 
-def solve_dijkstra_single_path(graph, node_to_voxel, voxel_to_node, nodes_mask, start_node=None, exit_mask=None):
+def solve_dijkstra_multiple_paths(graph, node_to_voxel, voxel_to_node,
+                                  nodes_mask, start_node=None, exit_mask=None,
+                                  nb_paths=100):
     """
-    Computes the shortest paths from one node to any node in the exit mask.
-
-    Parameters
-    ----------
-    graph : scipy.sparse.csr_array
-        Normalized sparse adjacency matrix. Smaller weights must correspond
-        to a better path.
-    node_to_voxel : np.ndarray
-        Maps each node ID to its voxel coordinates and direction index:
-        node_to_voxel[node_id] = [x, y, z, direction_index].
-    voxel_to_node : np.ndarray
-        Maps each voxel and direction index to a node ID:
-        voxel_to_node[x, y, z, i] = node_id, or -1 if no node exists.
-    nodes_mask : np.ndarray
-        Binary mask of which voxels are assigned to graph tracking.
-    start_node : int, optional
-        Starting point from which we calculate the shortest path.
-    exit mask : np.ndarray, optional
-        Allowed endpoints for the shortest path.
-
-    Returns
-    -------
-    path_node : np.ndarray
-        Shortest path, represented as a list of nodes.
-    """
-
-    # Create exit mask if not provided
-    if exit_mask is None:
-        footprint = np.ones((5, 5, 5), dtype=bool)
-        expanded_mask = binary_dilation(nodes_mask, structure=footprint)
-        exit_mask = expanded_mask & ~nodes_mask
-
-    targets = []
-    for voxel in np.argwhere(exit_mask):
-        nodes = voxel_to_node[tuple(voxel)]
-        for node in nodes:
-            targets.append(node)
-
-    dist_matrix, predecessors = dijkstra(graph,
-                                         directed=True,
-                                         indices=start_node,
-                                         return_predecessors=True)
-
-    best_target = min(
-        targets,
-        key=lambda t: dist_matrix[t] /
-        _path_length(predecessors, start_node, t, node_to_voxel)
-    )
-
-    path_node = _get_path(predecessors, start_node, best_target)
-
-    return path_node
-
-
-def solve_dijkstra_multiple_paths(graph, node_to_voxel, voxel_to_node, nodes_mask, start_node=None, exit_mask=None, nb_paths=100):
-    """
-    Computes the shortest paths from one node to multiple nodes in the exit mask.
+    Computes the shortest paths from one node to multiple nodes in the exit
+    mask.
 
     Parameters
     ----------
@@ -88,7 +36,7 @@ def solve_dijkstra_multiple_paths(graph, node_to_voxel, voxel_to_node, nodes_mas
     -------
     path_node : np.ndarray
         Shortest paths, represented as a list of lists of nodes.
-        Paths are sorted from shortest to longest. 
+        Paths are sorted from shortest to longest.
     """
 
     # Create exit mask if not provided
@@ -196,9 +144,9 @@ def path_is_valid(path_voxel, max_angle_deg=60.0):
     Parameters
     ----------
     path_voxel : np.ndarray
-        The path, represented as a list of voxels. 
+        The path, represented as a list of voxels.
     max_angle_deg : float, optional
-        The maximum tolerated angle. 
+        The maximum tolerated angle.
     """
 
     max_angle_rad = np.cos(np.radians(max_angle_deg))

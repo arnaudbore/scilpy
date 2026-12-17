@@ -523,13 +523,16 @@ class Tracker(object):
                     logging.debug("TRACKER no progress, stop")
                     propagation_can_continue = False
                     break
-                new_pos = line[-1]
-
-                # Verify that our RAP propagated point stays within the tracking mask
-                propagation_can_continue = self._verify_stopping_criteria(new_pos)
-                if not propagation_can_continue:
+                # RAP may add many points at once (e.g. a whole graph path).
+                # Every new point must stay inside the tracking mask and the
+                # volume, not only the last one. Cut the line at the first
+                # point that leaves it.
+                first_invalid = next(
+                    (i for i in range(prev_len, len(line))
+                     if not self._verify_stopping_criteria(line[i])), None)
+                if first_invalid is not None:
                     logging.debug("TRACKER out of mask, stop.")
-                    line.pop()
+                    del line[first_invalid:]
                     break
 
                 step_count += 1
